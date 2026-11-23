@@ -199,6 +199,48 @@ SELECT _assert('class_fraction: relationship is Within a Radius, source value na
 SELECT _assert('class_fraction: location outside the raster gives no row', NOT EXISTS (SELECT 1 FROM working.external_exposure WHERE person_id = 900004));
 
 -- -------------------------------------------------------------------------
+-- Bands that declare no nodata value: the cells outside the buffer outline that ST_Clip fills must not be counted
+-- (the fill is the cell type's minimum, -3.4e38 for 32BF and 0 for 8BUI). Same grid as above, no nodata declared.
+-- -------------------------------------------------------------------------
+CREATE TABLE public.test_raster_nodecl AS
+SELECT ST_SetValues(
+         ST_AddBand(ST_MakeEmptyRaster(4, 4, -2026000, 1464000, 1000, -1000, 0, 0, 5070), '32BF'::text, 0, NULL),
+         1, 1, 1,
+         ARRAY[[11, 12, 13, 14], [21, 22, 23, 24], [31, 32, 33, 34], [41, 42, 43, 44]]::double precision[][]) AS rast;
+
+CREATE TABLE public.test_raster_class_nodecl AS
+SELECT ST_SetValues(
+         ST_AddBand(ST_MakeEmptyRaster(4, 4, -2026000, 1464000, 1000, -1000, 0, 0, 5070), '8BUI'::text, 1, NULL),
+         1, 1, 1,
+         ARRAY[[1, 2, 1, 1], [2, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1]]::double precision[][]) AS rast;
+
+SELECT _assert('fixture: the two bands declare no nodata value',
+    (SELECT bool_and(ST_BandNoDataValue(rast, 1) IS NULL)
+     FROM (SELECT rast FROM public.test_raster_nodecl UNION ALL SELECT rast FROM public.test_raster_class_nodecl) t));
+
+SELECT backbone.gdsc_load_raster_variable($${
+  "table_id": "test_raster_nodecl", "variable_id": "test_nodecl", "start_date": "2014-01-01", "end_date": "2015-12-31"}$$::jsonb);
+SELECT backbone.gdsc_load_raster_variable($${
+  "table_id": "test_raster_class_nodecl", "variable_id": "test_class_nodecl", "start_date": "2014-01-01", "end_date": "2015-12-31"}$$::jsonb);
+
+DELETE FROM working.external_exposure;
+SELECT working.spatial_join_raster_from_catalog('test_nodecl', 'test_raster_nodecl', 'buffer_mean', 1100);
+
+SELECT _assert('buffer_mean, no nodata declared: the cells outside the outline are not in the mean (11, 12, 21 = 14.667)',
+    (SELECT count(*) > 0 AND bool_and(abs(value_as_number::float8 - (14.0 + 2.0/3.0)) < 1e-6)
+     FROM working.external_exposure WHERE person_id = 900001));
+
+DELETE FROM working.external_exposure;
+SELECT working.spatial_join_raster_from_catalog('test_class_nodecl', 'test_raster_class_nodecl', 'class_fraction', 1100);
+
+SELECT _assert('class_fraction, no nodata declared: the fill is not a class (only 1 = 1/3 and 2 = 2/3)',
+    (SELECT array_agg(modifier_source_value || '=' || round(value_as_number::numeric, 4) ORDER BY modifier_source_value)
+          = ARRAY['1=0.3333', '2=0.6667']
+     FROM working.external_exposure WHERE person_id = 900001));
+
+DELETE FROM working.external_exposure;
+
+-- -------------------------------------------------------------------------
 -- Routing helpers used by ingest_datasource
 -- -------------------------------------------------------------------------
 INSERT INTO backbone.data_source (dataset_id, dataset_name, measurement_technique) VALUES

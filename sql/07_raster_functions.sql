@@ -327,7 +327,8 @@ BEGIN
                     AND rl.start_date <= gol.end_date AND rl.end_date >= gol.start_date
                 CROSS JOIN LATERAL (SELECT ST_Transform(ST_Buffer(gol.geom::geography, %6$L)::geometry, rl.srid) AS b OFFSET 0) p
                 JOIN %4$I.%3$I r ON %5$s AND ST_ConvexHull(r.%1$I) && p.b AND ST_Intersects(r.%1$I, p.b)
-                CROSS JOIN LATERAL (SELECT ST_SummaryStats(ST_Clip(r.%1$I, rl.band, p.b, true)) AS st) ss
+                CROSS JOIN LATERAL (SELECT ST_SummaryStats(ST_Clip(r.%1$I, rl.band, p.b,
+                    COALESCE(ST_BandNoDataValue(r.%1$I, rl.band), ST_MinPossibleValue(ST_BandPixelType(r.%1$I, rl.band))), true)) AS st) ss
                 GROUP BY gol.location_history_id, rl.raster_layer_id, gol.location_id, gol.domain_id, gol.entity_id, rl.start_date, rl.end_date, gol.start_date, gol.end_date
             $SQL$, v_tbl.raster_column, v_attr_index_id, v_tbl.raster_table, v_tbl.raster_schema, v_filename_cond, p_buffer_meters);
         ELSE
@@ -345,7 +346,8 @@ BEGIN
                         AND rl.start_date <= gol.end_date AND rl.end_date >= gol.start_date
                     CROSS JOIN LATERAL (SELECT ST_Transform(ST_Buffer(gol.geom::geography, %6$L)::geometry, rl.srid) AS b OFFSET 0) p
                     JOIN %4$I.%3$I r ON %5$s AND ST_ConvexHull(r.%1$I) && p.b AND ST_Intersects(r.%1$I, p.b)
-                    CROSS JOIN LATERAL ST_ValueCount(ST_Clip(r.%1$I, rl.band, p.b, true), 1, true) AS vc(class_value, n)
+                    CROSS JOIN LATERAL ST_ValueCount(ST_Clip(r.%1$I, rl.band, p.b,
+                        COALESCE(ST_BandNoDataValue(r.%1$I, rl.band), ST_MinPossibleValue(ST_BandPixelType(r.%1$I, rl.band))), true), 1, true) AS vc(class_value, n)
                     GROUP BY gol.location_history_id, rl.raster_layer_id, gol.location_id, gol.domain_id, gol.entity_id,
                              rl.start_date, rl.end_date, gol.start_date, gol.end_date, vc.class_value
                 ) t
