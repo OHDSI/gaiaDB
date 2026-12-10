@@ -5,10 +5,14 @@
 -- flat JSON-LD functions of 02_jsonld_ingestion_functions.sql (data_source, variable_source, geom_index,
 -- attr_index), from the recipe alone:
 --
---   * the validity period is declared (gaia:validity), never inferred from a name or a coverage;
+--   * the validity period is the declared one (gaia:validity), never inferred from a name or a coverage; a recipe
+--     that declares none is registered for the static period (1900-01-01 to 2100-12-31), with a notice;
 --   * a variable's role decides whether it is registered for loading (a measure is; identifiers and names are not);
---   * the nodata value, the feature label column and the retrieval/derivation settings are read from the recipe
+--   * the nodata value (gaia:missing), the feature label column, the boundary sets a table attaches to
+--     (gaia:attachesTo) and the geomSpec/attrSpec/retrieval/derivation settings are read from the recipe
 --     (the first two used to be typed at load time).
+--
+-- Not loaded yet: mapping (crosswalk) recipes, which are refused with a message (see OHDSI/GIS#542).
 --
 -- Scope: metadata only. Loading values (gdsc_load_*) and running the ETL still use the existing functions and the
 -- meta_etl file. The recipe parts a loader needs are kept in data_source.etl_metadata for that follow-up.
@@ -28,6 +32,67 @@ RETURNS BOOLEAN AS $$
                 CASE WHEN jsonb_typeof(p_doc->'schema:subjectOf'->'dcterms:conformsTo') = 'array'
                      THEN p_doc->'schema:subjectOf'->'dcterms:conformsTo' ELSE '[]'::jsonb END) c),
         FALSE);
+$$ LANGUAGE sql IMMUTABLE;
+
+
+-- ---------------------------------------------------------------------------
+-- backbone.recipe_profile
+-- The Gaia recipe profile a document declares (an https://w3id.org/ohdsi/gaia/recipe/... entry of
+-- schema:subjectOf/dcterms:conformsTo), or NULL when it declares none. Used to refuse a recipe of another
+-- profile instead of reading it as a flat JSON-LD document.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION backbone.recipe_profile(p_doc JSONB)
+RETURNS TEXT AS $$
+    SELECT c->>'@id'
+    FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(p_doc->'schema:subjectOf'->'dcterms:conformsTo') = 'array'
+                 THEN p_doc->'schema:subjectOf'->'dcterms:conformsTo' ELSE '[]'::jsonb END) c
+    WHERE c->>'@id' LIKE 'https://w3id.org/ohdsi/gaia/recipe/%'
+    ORDER BY (c->>'@id' = 'https://w3id.org/ohdsi/gaia/recipe/0.1') DESC
+    LIMIT 1;
+$$ LANGUAGE sql IMMUTABLE;
+
+
+-- ---------------------------------------------------------------------------
+-- backbone.recipe_attaches_to
+-- The boundary sets (recipe ids) the variables of a recipe attach to: every gaia:attachesTo entry and every
+-- attrSpec join target, without duplicates, in the order they first appear. Empty for a recipe with none.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION backbone.recipe_attaches_to(p_doc JSONB)
+RETURNS TEXT[] AS $$
+    SELECT COALESCE(array_agg(t ORDER BY first_pos), ARRAY[]::TEXT[])
+    FROM (
+        SELECT t, min(pos) AS first_pos
+        FROM (
+            SELECT a.t, v.ord * 1000 + a.ord AS pos
+            FROM jsonb_array_elements(COALESCE(p_doc->'schema:variableMeasured', '[]'::jsonb)) WITH ORDINALITY v(var, ord)
+            CROSS JOIN LATERAL jsonb_array_elements_text(
+                CASE WHEN jsonb_typeof(v.var->'gaia:attachesTo') = 'array' THEN v.var->'gaia:attachesTo' ELSE '[]'::jsonb END
+            ) WITH ORDINALITY a(t, ord)
+            UNION ALL
+            SELECT v.var->'gaia:attrSpec'->'join'->>'to', v.ord * 1000 + 999
+            FROM jsonb_array_elements(COALESCE(p_doc->'schema:variableMeasured', '[]'::jsonb)) WITH ORDINALITY v(var, ord)
+            WHERE v.var->'gaia:attrSpec'->'join'->>'to' IS NOT NULL
+        ) x
+        GROUP BY t
+    ) y;
+$$ LANGUAGE sql IMMUTABLE;
+
+
+-- ---------------------------------------------------------------------------
+-- backbone.recipe_missing_number
+-- The numeric missing value of a variable: the first entry of gaia:missing that reads as a number (the strings
+-- that mean "no value"; "-9999" gives -9999, "NA" is skipped). NULL when there is none.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION backbone.recipe_missing_number(p_variable JSONB)
+RETURNS NUMERIC AS $$
+    SELECT m::NUMERIC
+    FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(p_variable->'gaia:missing') = 'array' THEN p_variable->'gaia:missing' ELSE '[]'::jsonb END
+         ) WITH ORDINALITY e(m, ord)
+    WHERE btrim(m) ~ '^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$'
+    ORDER BY ord
+    LIMIT 1;
 $$ LANGUAGE sql IMMUTABLE;
 
 
@@ -113,6 +178,8 @@ DECLARE
     v_start      DATE;
     v_end        DATE;
     v_technique  JSONB;
+    v_attaches   TEXT[] := backbone.recipe_attaches_to(p_doc);
+    v_attr_specs JSONB;
 BEGIN
     IF NOT backbone.is_recipe(p_doc) THEN
         RAISE EXCEPTION 'not a recipe: schema:subjectOf/dcterms:conformsTo must include https://w3id.org/ohdsi/gaia/recipe/0.1';
@@ -123,12 +190,19 @@ BEGIN
     IF v_dataset_id IS NULL OR split_part(v_dataset_id, '/', array_length(string_to_array(v_dataset_id, '/'), 1)) <> v_table_id THEN
         RAISE EXCEPTION 'recipe @id (%) must end with the table id (%)', v_dataset_id, v_table_id;
     END IF;
-    IF v_rep NOT IN ('vector', 'raster', 'table') THEN
+    IF v_rep = 'mapping' THEN
+        RAISE EXCEPTION 'recipe % is a mapping (crosswalk) recipe; this gaiaDB does not load mapping recipes yet (see OHDSI/GIS#542)', v_table_id;
+    END IF;
+    IF v_rep IS NULL OR v_rep NOT IN ('vector', 'raster', 'table') THEN
         RAISE EXCEPTION 'recipe % has no valid gaia:representation (%)', v_table_id, v_rep;
     END IF;
-    SELECT s.start_date, s.end_date INTO v_start, v_end FROM backbone.recipe_validity(p_doc->'gaia:validity') s;
-    IF v_start IS NULL OR v_end IS NULL THEN
-        RAISE EXCEPTION 'recipe % must declare gaia:validity (a period or static); it is not inferred', v_table_id;
+    IF p_doc ? 'gaia:validity' THEN
+        SELECT s.start_date, s.end_date INTO v_start, v_end FROM backbone.recipe_validity(p_doc->'gaia:validity') s;
+        IF v_start IS NULL OR v_end IS NULL THEN
+            RAISE EXCEPTION 'recipe % has a gaia:validity that cannot be read (a period with start and end, or static)', v_table_id;
+        END IF;
+    ELSE
+        RAISE NOTICE 'recipe % declares no gaia:validity: registered for the static period (nothing is inferred)', v_table_id;
     END IF;
 
     -- geom_type as the flat entries give it: the geometry of a vector, a table's target geometry, else a label
@@ -137,7 +211,7 @@ BEGIN
         WHEN 'raster' THEN 'Raster Dataset'
         ELSE COALESCE(
             (SELECT ds.geom_type FROM backbone.data_source ds
-             WHERE ds.dataset_id LIKE '%/' || (p_doc->'gaia:joinsTo'->>'gaia:table')
+             WHERE ds.dataset_id LIKE '%/' || v_attaches[1]
              LIMIT 1),
             'Table Dataset')
     END;
@@ -145,7 +219,7 @@ BEGIN
     v_srid := COALESCE(
         substring(p_doc->'geosparql:crs'->>'@id' from '/EPSG/0/([0-9]+)$')::INTEGER,
         (SELECT ds.srid FROM backbone.data_source ds
-         WHERE ds.dataset_id LIKE '%/' || (p_doc->'gaia:joinsTo'->>'gaia:table') LIMIT 1),
+         WHERE ds.dataset_id LIKE '%/' || v_attaches[1] LIMIT 1),
         4326);
 
     -- the legacy measurementTechnique terms, so datasource_structure() and the raster registration work as before
@@ -155,6 +229,14 @@ BEGIN
         v_technique := v_technique || jsonb_build_array(jsonb_build_object(
             'termCode', p_doc->>'gaia:geometryType', 'inDefinedTermSet', jsonb_build_object('name', 'vectorGeometry')));
     END IF;
+
+    -- per variable, what a loader needs to turn staged columns into attribute rows
+    SELECT jsonb_object_agg(v->>'schema:name', jsonb_strip_nulls(jsonb_build_object(
+               'attaches_to', v->'gaia:attachesTo', 'attr_spec', v->'gaia:attrSpec', 'missing', v->'gaia:missing',
+               'date_format', v->'gaia:dateFormat')))
+      INTO v_attr_specs
+      FROM jsonb_array_elements(COALESCE(p_doc->'schema:variableMeasured', '[]'::jsonb)) v
+     WHERE v ?| ARRAY['gaia:attachesTo', 'gaia:attrSpec', 'gaia:missing', 'gaia:dateFormat'];
 
     INSERT INTO backbone.data_source (
         dataset_id, dataset_name, dataset_version, description, license,
@@ -175,9 +257,13 @@ BEGIN
             'representation',   v_rep,
             'geometry_type',    p_doc->'gaia:geometryType',
             'label_column',     p_doc->'gaia:labelColumn',
-            'joins_to',         p_doc->'gaia:joinsTo',
+            'attaches_to',      CASE WHEN cardinality(v_attaches) > 0 THEN to_jsonb(v_attaches) END,
+            'place_key',        p_doc->'gaia:placeKey',
             'validity',         p_doc->'gaia:validity',
             'update_frequency', p_doc->'gaia:updateFrequency',
+            'read',             p_doc->'gaia:read',
+            'geom_spec',        p_doc->'gaia:geomSpec',
+            'attr_specs',       v_attr_specs,
             'files',            p_doc->'gaia:files',
             'retrieval',        p_doc->'gaia:retrieval',
             'derivation',       p_doc->'gaia:derivation'))
@@ -231,7 +317,9 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'data_source_uuid % not found in backbone.data_source (run ingest_recipe_metadata first)', p_data_source_uuid;
     END IF;
-    SELECT s.start_date, s.end_date INTO v_ds_start, v_ds_end FROM backbone.recipe_validity(p_doc->'gaia:validity') s;
+    -- the dataset's period, or the static period when the recipe declares none (see ingest_recipe_metadata)
+    SELECT s.start_date, s.end_date INTO v_ds_start, v_ds_end
+      FROM backbone.recipe_validity(COALESCE(p_doc->'gaia:validity', '{"gaia:static": true}'::jsonb)) s;
 
     SELECT geom_index_id INTO v_geom_index FROM backbone.geom_index WHERE table_name = v_table_id;
     IF NOT FOUND THEN
@@ -280,8 +368,7 @@ BEGIN
         RETURNING variable_source_id INTO v_vs_id;
 
         IF v_role = 'Measure' OR (v_role = 'Attribute' AND (v_numeric OR v_type IN ('jsonb', 'json'))) THEN
-            v_nodata := CASE WHEN jsonb_typeof(v_var->'cdi:nullSequence') = 'number'
-                             THEN (v_var->>'cdi:nullSequence')::NUMERIC END;
+            v_nodata := backbone.recipe_missing_number(v_var);
             IF NOT EXISTS (SELECT 1 FROM backbone.attr_index WHERE table_name = v_table_id AND variable_name = v_var->>'schema:name') THEN
                 INSERT INTO backbone.attr_index (
                     geom_index_id, variable_source_id, table_name, variable_name, variable_desc,
@@ -307,5 +394,5 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-COMMENT ON FUNCTION backbone.ingest_recipe_metadata IS 'Fill backbone.data_source from a recipe (profile v0.1): the validity is declared, not inferred.';
+COMMENT ON FUNCTION backbone.ingest_recipe_metadata IS 'Fill backbone.data_source from a recipe (profile v0.1): the validity is declared, not inferred (none declared: the static period).';
 COMMENT ON FUNCTION backbone.ingest_recipe_variables IS 'Fill variable_source, geom_index and attr_index from a recipe; only measures (and numeric or jsonb attributes) are registered for loading.';

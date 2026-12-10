@@ -452,6 +452,10 @@ BEGIN
         v_data_source_uuid := backbone.ingest_recipe_metadata(v_jsonld);
         v_dataset_name     := v_jsonld->>'schema:name';
         v_var_count        := backbone.ingest_recipe_variables(v_jsonld, v_data_source_uuid);
+    ELSIF backbone.recipe_profile(v_jsonld) IS NOT NULL THEN
+        -- a recipe of another profile: refuse it rather than read it as a flat document
+        RAISE EXCEPTION 'document declares recipe profile %; this gaiaDB reads https://w3id.org/ohdsi/gaia/recipe/0.1',
+            backbone.recipe_profile(v_jsonld);
     ELSE
         v_data_source_uuid := backbone.ingest_jsonld_metadata(v_jsonld);
         v_dataset_name     := v_jsonld->>'name';
