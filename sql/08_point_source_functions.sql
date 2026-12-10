@@ -239,10 +239,11 @@ BEGIN
                    GREATEST(w.s, gol.start_date) AS s, LEAST(w.e, gol.end_date) AS e,
                    sum(nn.val * nn.wt) / sum(nn.wt) AS v, min(nn.d) AS d_nearest
             FROM working.location_merge gol
-            -- the time windows of the variable (one per year, month, ...; plain equality on the dates so that the attribute index is used)
+            -- the time windows of the variable (one per year, month, ...; plain equality on the start date so that the attribute index is used).
+            -- A window with no end date is open-ended: unbounded in the overlap test only, 'infinity' is never stored.
             JOIN (SELECT DISTINCT att.attr_start_date AS s, att.attr_end_date AS e
                   FROM %7$I.%8$I att WHERE att.attr_index_id = %9$L) w
-              ON w.s <= gol.end_date AND w.e >= gol.start_date
+              ON w.s <= gol.end_date AND COALESCE(w.e, 'infinity'::date) >= gol.start_date
             CROSS JOIN LATERAL (
                 SELECT q.val, q.d, 1.0 / power(GREATEST(q.d, 1.0), %10$L::numeric) AS wt
                 FROM (
@@ -250,7 +251,7 @@ BEGIN
                     FROM %7$I.%8$I att
                     JOIN %11$I.%12$I geo ON att.geom_record_id = geo.geom_record_id
                     WHERE att.attr_index_id = %9$L
-                      AND att.attr_start_date = w.s AND att.attr_end_date = w.e
+                      AND att.attr_start_date = w.s AND att.attr_end_date IS NOT DISTINCT FROM w.e
                       AND att.value_as_number IS NOT NULL AND gol.geom IS NOT NULL
                       %15$s
                     ORDER BY geo.geom_wgs84::geography <-> gol.geom::geography

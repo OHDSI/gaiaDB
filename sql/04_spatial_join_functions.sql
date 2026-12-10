@@ -169,11 +169,13 @@ BEGIN
         JOIN %8$I.%9$I geo ON att.geom_record_id = geo.geom_record_id
         -- Each attr row carries its own time window (e.g. one month of a
         -- 2014-2019 series); attr_index only holds the variable's overall
-        -- span, so use it only as a fallback for rows loaded without dates.
+        -- span, so use it only as a fallback for a row loaded without a start date.
+        -- A row with a start date and no end date is open-ended (it has not ended):
+        -- its end stays NULL here, and no end date is taken from attr_index.
         CROSS JOIN LATERAL (
             SELECT
                 COALESCE(att.attr_start_date, %2$L::date) AS attr_start_date,
-                COALESCE(att.attr_end_date, %3$L::date) AS attr_end_date
+                att.attr_end_date AS attr_end_date
         ) att_dates
         JOIN working.location_merge gol
             ON %10$s(
@@ -183,16 +185,17 @@ BEGIN
                     ELSE geo.geom_wgs84
                 END
             )
+            -- an open-ended row is unbounded in the overlap test only; 'infinity' is never stored
             AND (
-                gol.start_date BETWEEN att_dates.attr_start_date AND att_dates.attr_end_date
-                OR gol.end_date BETWEEN att_dates.attr_start_date AND att_dates.attr_end_date
-                OR (gol.start_date <= att_dates.attr_start_date AND gol.end_date >= att_dates.attr_end_date)
+                gol.start_date BETWEEN att_dates.attr_start_date AND COALESCE(att_dates.attr_end_date, 'infinity'::date)
+                OR gol.end_date BETWEEN att_dates.attr_start_date AND COALESCE(att_dates.attr_end_date, 'infinity'::date)
+                OR (gol.start_date <= att_dates.attr_start_date AND gol.end_date >= COALESCE(att_dates.attr_end_date, 'infinity'::date))
             )
         WHERE att.attr_index_id = %13$L
     $SQL$,
         v_attr_concept_id,          -- 1: exposure_concept_id
         v_attr_start_date,          -- 2: fallback start date for attr rows without their own window
-        v_attr_end_date,            -- 3: fallback end date for attr rows without their own window
+        v_attr_end_date,            -- 3: (unused: an attr row without an end date is open-ended)
         v_attr_source_concept_id,   -- 4: (unused)
         COALESCE(v_variable_source_id::text, p_variable_name),  -- 5: exposure_source_value (variable_source_id)
         v_attr_schema,              -- 6: FROM attr instance schema
