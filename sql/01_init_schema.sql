@@ -165,7 +165,7 @@ CREATE TABLE backbone.attr_index (
     unit_concept_id int4 NULL,
     unit_source_value varchar NULL,
     attr_start_date date NOT NULL,
-    attr_end_date date NOT NULL,
+    attr_end_date date NULL, -- NULL = open-ended: the variable has not ended
     attr_no_value_as_number numeric NULL,
     attr_no_value_as_string varchar NULL,
     qualifier_concept_id int4 NULL,
@@ -184,7 +184,7 @@ CREATE TABLE IF NOT EXISTS backbone.attr_template (
       REFERENCES backbone.attr_index (attr_index_id),
     attr_concept_id INTEGER,
     attr_start_date DATE NOT NULL,
-    attr_end_date DATE NOT NULL,
+    attr_end_date DATE, -- NULL = open-ended: the record has not ended (no far-future date is stored)
     value_as_number DOUBLE PRECISION,
     value_as_string TEXT,
     value_as_concept_id INTEGER,
